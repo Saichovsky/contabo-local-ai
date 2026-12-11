@@ -1,0 +1,36 @@
+name: Terraform
+
+# Manual trigger (use this). The push-to-master trigger below is intentionally
+# commented out; uncomment it when you want merges to master to run the check.
+on:
+  workflow_dispatch:
+  # push:
+  #   branches: [ "master" ]
+
+jobs:
+  check:
+    name: Validate Terraform configuration
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.5"
+
+      - name: Terraform format check
+        run: terraform fmt -check
+        working-directory: terraform
+
+      - name: Terraform init (install provider)
+        run: terraform init
+        working-directory: terraform
+
+      - name: Terraform validate
+        run: terraform validate
+        working-directory: terraform
+
+      - name: Run configuration tests
+        run: bash tests/validate.sh

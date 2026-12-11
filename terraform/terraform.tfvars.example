@@ -1,0 +1,36 @@
+# Example variables file. Copy to terraform.tfvars and fill in your values.
+# This file contains only safe placeholders — never real credentials.
+# terraform.tfvars is gitignored and must not be committed.
+
+contabo_oauth2_client_id = "your-contabo-oauth2-client-id"
+contabo_oauth2_client_secret = "your-contabo-oauth2-client-secret"
+contabo_oauth2_user = "your-contabo-api-username"
+contabo_oauth2_pass = "your-contabo-api-password"
+
+instance_name = "contabo-ollama"
+vps_plan      = "cloud_vps_plus_16"
+location      = "eu"           # EU location identifier; confirm against provider docs
+os_image      = "almalinux-10-x86_64"
+
+ssh_public_key = "ssh-ed25519 AAAA... your-key comment"
+admin_username = "aiops"
+
+# Trusted SSH CIDRs. Empty means SSH access is a deployment prerequisite — do
+# not open SSH broadly by default.
+ssh_trusted_cidrs = ["203.0.113.0/32"]  # replace with your actual CIDR(s)
+
+ollama_host = "127.0.0.1:11434"
+
+# Tailscale: normal service access to Ollama is over the tailnet. SSH is for
+# administration only.
+enable_tailscale = true
+tailscale_auth_key = "tskey-auth-... your-tailscale-auth-key"
+tailscale_subnet = "100.64.0.0/10"
+
+ollama_models = [
+  { name = "codellama",  tag = "7b-instruct" },
+  { name = "deepseek-coder", tag = "6.7b-instruct" },
+]
+
+# Optional domain — only for a later, explicitly-approved public HTTPS endpoint.
+domain = ""

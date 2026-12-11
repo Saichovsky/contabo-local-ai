@@ -1,0 +1,26 @@
+# Local Terraform state and plans (may contain sensitive values)
+*.tfstate
+*.tfstate.backup
+*.tfvars
+!*.tfvars.example
+*.tfvars.backup
+.terraform/
+*.terraform.*
+tfplan/
+
+# Secrets and credentials
+*.key
+*.pem
+*.secret
+*.env
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Editor
+.idea/
+.vscode/
+*.swp
+*.swo
+*~

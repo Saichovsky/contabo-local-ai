@@ -1,0 +1,22 @@
+[Unit]
+Description=Ollama Service
+Documentation=https://ollama.com/
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Ollama binds loopback only via /etc/ollama/env (OLLAMA_HOST=127.0.0.1:11434).
+EnvironmentFile=-/etc/ollama/env
+ExecStart=/usr/local/bin/ollama serve
+# Dedicated, unprivileged service account created by the official installer.
+User=ollama
+Group=ollama
+Restart=always
+RestartSec=5
+# Hardening: no new privileges, private tmp.
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,212 @@
+#cloud-config
+hostname: ${instance_name}
+
+# Bootstrap configuration rendered by Terraform (templatefile). Sourced by the
+# bootstrap script; values come from Terraform variables.
+write_files:
+  - path: /etc/contabo-ollama.conf
+    content: |
+      ADMIN_USER="${admin_username}"
+      SSH_PUBLIC_KEY="${ssh_public_key}"
+      SSH_TRUSTED_CIDRS="${ssh_trusted_cidrs}"
+      OLLAMA_HOST="${ollama_bind}"
+      INSTANCE_NAME="${instance_name}"
+      ENABLE_TAILSCALE="${enable_tailscale}"
+      TAILSCALE_SUBNET="${tailscale_subnet}"
+      TAILSCALE_AUTH_KEY="${tailscale_auth_key}"
+
+  - path: /etc/ssh/sshd_config.d/99-contabo-ollama.conf
+    content: |
+      # Host hardening for the Contabo VPS.
+      # SSH is for server administration only. Normal access to Ollama is
+      # over Tailscale (tailnet), not over the public internet and not over SSH.
+      Port 22
+      PermitRootLogin no
+      PasswordAuthentication no
+      PubkeyAuthentication yes
+      AllowUsers ${admin_username}
+
+  - path: /etc/ollama/env
+    content: |
+      OLLAMA_HOST=${ollama_bind}
+
+  - path: /etc/contabo-ollama-models.conf
+    content: |
+${ollama_models_conf}
+
+  - path: /usr/local/bin/pull-models.sh
+    permissions: "0755"
+    content: |
+      #!/bin/bash
+      set -uo pipefail
+
+      MODELS_CONF="/etc/contabo-ollama-models.conf"
+      OLLAMA_HOST="$${OLLAMA_HOST:-127.0.0.1:11434}"
+      export OLLAMA_HOST
+
+      failures=0
+
+      pull_one() {
+        local spec="$${1}"
+        echo "==> Pulling $${spec} ..."
+        if ollama pull "$${spec}"; then
+          echo "==> OK: $${spec} pulled successfully."
+        else
+          echo "!! FAILED to pull $${spec}" >&2
+          failures=$((failures + 1))
+        fi
+      }
+
+      if [[ $# -gt 0 ]]; then
+        for spec in "$@"; do
+          pull_one "$${spec}"
+        done
+      else
+        if [[ ! -f "$${MODELS_CONF}" ]]; then
+          echo "!! No models file at $${MODELS_CONF} and no models supplied on the command line." >&2
+          echo "   Supply models as arguments: $0 codellama:7b-instruct deepseek-coder:6.7b-instruct" >&2
+          exit 2
+        fi
+        while read -r name tag || [[ -n "$${name}" ]]; do
+          [[ -z "$${name}" || "$${name}" == \#* ]] && continue
+          pull_one "$${name}:$${tag}"
+        done < "$${MODELS_CONF}"
+      fi
+
+      if [[ $${failures} -gt 0 ]]; then
+        echo "!! $${failures} model(s) failed to pull." >&2
+        exit 1
+      fi
+
+      echo "==> All requested models pulled."
+
+  - path: /usr/local/bin/contabo-ollama-bootstrap.sh
+    permissions: "0755"
+    content: |
+      #!/bin/bash
+      set -euo pipefail
+
+      exec > >(tee -a /var/log/contabo-ollama-bootstrap.log) 2>&1
+      echo "=== contabo-ollama-bootstrap started $(date -Is) ==="
+
+      source /etc/contabo-ollama.conf
+
+      # 1. Hostname
+      hostnamectl set-hostname "${instance_name}"
+
+      # 2. Non-root administrative account with sudo access
+      if ! id "$${ADMIN_USER}" >/dev/null 2>&1; then
+        useradd -m -s /bin/bash "$${ADMIN_USER}"
+        usermod -aG wheel "$${ADMIN_USER}"
+      fi
+      echo "$${ADMIN_USER} ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/01-$${ADMIN_USER}
+      chmod 0440 /etc/sudoers.d/01-$${ADMIN_USER}
+
+      # Install the supplied SSH public key for the admin account
+      mkdir -p /home/$${ADMIN_USER}/.ssh
+      echo "$${SSH_PUBLIC_KEY}" > /home/$${ADMIN_USER}/.ssh/authorized_keys
+      chown -R $${ADMIN_USER}:$${ADMIN_USER} /home/$${ADMIN_USER}/.ssh
+      chmod 700 /home/$${ADMIN_USER}/.ssh
+      chmod 600 /home/$${ADMIN_USER}/.ssh/authorized_keys
+
+      # No password login for the admin account
+      passwd -l "$${ADMIN_USER}" || true
+
+      # 3. sshd hardening (disable password auth + root login)
+      systemctl enable sshd
+      systemctl restart sshd
+
+      # 4. Host firewall: firewalld.
+      #    SSH (22) only from trusted CIDRs (administration only).
+      #    Ollama (11434) only from the Tailscale subnet -- never from the
+      #    public internet. Default zone target rejects everything else.
+      dnf install -y firewalld
+      systemctl enable --now firewalld
+      firewall-cmd --permanent --zone=public --remove-service=ssh >/dev/null 2>&1 || true
+      read -ra TRUSTED_CIDRS <<< "$${SSH_TRUSTED_CIDRS}"
+      for cidr in "$${TRUSTED_CIDRS[@]}"; do
+        firewall-cmd --permanent --zone=public \
+          --add-rich-rule="rule family='ipv4' source address='$cidr' service name='ssh' accept"
+      done
+      if [[ "$${ENABLE_TAILSCALE}" == "true" ]]; then
+        firewall-cmd --permanent --zone=public \
+          --add-rich-rule="rule family='ipv4' source address='$${TAILSCALE_SUBNET}' port port='11434' protocol='tcp' accept"
+      fi
+      firewall-cmd --reload
+
+      # 5. SELinux enforcing
+      setenforce 1 || true
+      sed -i 's/^SELINUX=.*/SELINUX=enforcing/' /etc/selinux/config
+
+      # 6. Security updates: apply now, then auto-apply security updates
+      dnf -y update
+      dnf install -y dnf-automatic
+      sed -i 's/^apply_updates = .*/apply_updates = yes/' /etc/dnf/automatic.conf
+      systemctl enable --now dnf-automatic.timer
+
+      # 7. Time synchronisation
+      systemctl enable --now chronyd
+
+      # 8. Logging
+      systemctl enable --now rsyslog || true
+
+      # 9. Ollama via its official installation method.
+      #    Binds OLLAMA_HOST (0.0.0.0:11434 over Tailscale, or loopback only
+      #    when Tailscale is disabled). Runs as the dedicated 'ollama' system
+      #    account under systemd, enabled at boot. Model pulls are NOT
+      #    performed here -- they are an explicit, repeatable step refreshed
+      #    weekly by the ollama-pull-models.timer.
+      curl -fsSL https://ollama.com/install.sh | sh
+
+      mkdir -p /etc/systemd/system/ollama.service.d
+      cat > /etc/systemd/system/ollama.service.d/env.conf <<'EOF'
+      [Service]
+      EnvironmentFile=-/etc/ollama/env
+      EOF
+
+      systemctl daemon-reload
+      systemctl enable ollama
+      systemctl restart ollama || true
+
+      # 10. Tailscale: normal service access to Ollama is over the tailnet.
+      #     SSH remains for administration only. An auth key must be supplied
+      #     via var.tailscale_auth_key (sensitive; never committed).
+      if [[ "$${ENABLE_TAILSCALE}" == "true" ]]; then
+        curl -fsSL https://tailscale.com/install.sh | sh
+        systemctl enable --now tailscaled
+        tailscale up --authkey="$${TAILSCALE_AUTH_KEY}" --accept-routes || true
+      fi
+
+      # 11. Weekly model refresh timer (safe to rerun, reports failures).
+      systemctl daemon-reload
+      systemctl enable --now ollama-pull-models.timer
+
+      echo "=== contabo-ollama-bootstrap finished $(date -Is) ==="
+
+  - path: /etc/systemd/system/ollama-pull-models.service
+    content: |
+      [Unit]
+      Description=Pull configured Ollama models
+      Documentation=https://ollama.com/
+      After=ollama.service network-online.target
+      Wants=network-online.target
+
+      [Service]
+      Type=oneshot
+      EnvironmentFile=-/etc/ollama/env
+      ExecStart=/usr/local/bin/pull-models.sh
+
+  - path: /etc/systemd/system/ollama-pull-models.timer
+    content: |
+      [Unit]
+      Description=Weekly Ollama model refresh
+
+      [Timer]
+      OnCalendar=weekly
+      Persistent=true
+
+      [Install]
+      WantedBy=timers.target
+
+runcmd:
+  - /usr/local/bin/contabo-ollama-bootstrap.sh
